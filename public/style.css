@@ -5364,3 +5364,54 @@ body {
   color: #7C3AED !important;
   background: #F3E8FF !important;
 }
+
+/* Numeric Keypad Touchscreen */
+.pin-numpad {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+  width: 100%;
+  max-width: 270px;
+  margin: 14px auto 0 auto;
+}
+
+.pin-key {
+  background: #ffffff;
+  border: 1.5px solid #e2e8f0;
+  border-radius: 14px;
+  padding: 12px 0;
+  font-size: 22px;
+  font-weight: 700;
+  font-family: var(--font-header);
+  color: #1e293b;
+  cursor: pointer;
+  box-shadow: 0 4px 6px -1px rgba(0,0,0,0.05);
+  transition: all 0.15s ease;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pin-key:hover {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  transform: translateY(-2px);
+  box-shadow: 0 6px 12px -2px rgba(0,0,0,0.1);
+}
+
+.pin-key:active {
+  transform: translateY(1px);
+  background: #e2e8f0;
+}
+
+.pin-key-fn {
+  background: #f8fafc;
+  color: #64748b;
+  font-size: 16px;
+}
+
+.pin-key-fn:hover {
+  background: #fee2e2;
+  color: #ef4444;
+  border-color: #fca5a5;
+}
+

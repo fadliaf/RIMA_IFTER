@@ -6,8 +6,14 @@ sounddevice
 soundfile
 pygame
 av
-fastapi
-uvicorn
+fastapi==0.116.1
+uvicorn==0.35.0
 websockets
-pyserial
+pyserial==3.5
 python-multipart
+passlib[bcrypt]==1.9.5
+bcrypt==5.0.0
+python-dotenv
+cryptography==50.0.2
+httpx==0.28.1
+pytest==9.2.0

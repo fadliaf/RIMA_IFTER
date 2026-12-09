@@ -7,18 +7,41 @@ import shutil
 # Auto-resolve parent folder in python path to prevent import errors
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+# ── Secure Config Path (dapat di-override saat testing) ────────────────────────
+from pathlib import Path
+SECURE_CONFIG_PATH = Path(__file__).resolve().parents[1] / "data" / "secure_config.enc"
+
+# ── PIN / Config: load .env ──────────────────────────────────────────────────
+from dotenv import load_dotenv
+
+load_dotenv(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"))
+
 import threading
 import time
 import asyncio
 import glob
 import random
 import numpy as np
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.websockets import WebSocket, WebSocketDisconnect
 import uvicorn
 import src.config as config
+
+from src.security.audit import export_events, init_audit_db, log_event, query_events, verify_chain
+from src.security.authentication import auth_router, oidc_router
+from src.security.authorization import extract_principal, require_policy
+from src.security.encryption import load_encrypted_file, save_encrypted_file
+from src.hardware_gateway import (
+    can_actuate_now,
+    get_emergency_latch,
+    guarded_hardware_dispatch,
+    guarded_raw_dispatch,
+    is_simulation_locked,
+    set_emergency_latch,
+)
 
 # 1. Protect Serial import
 try:
@@ -59,16 +82,44 @@ except ImportError as e:
     print(f"[WARN] Optional AI dependencies (torch, librosa, sounddevice, soundfile) missing: {e}")
     print("[WARN] Microphone pitch tracking and AI song detection are disabled. Arduino control is fully functional.")
 
-app = FastAPI(title="Angklung AI & Pitch Backend")
+app = FastAPI(title="Angklung AI & Pitch Backend (R.I.M.A. IFTER)")
 
-# Enable CORS for Flutter Web client access
+# Security Headers & Same-Origin CORS (Demo vs Production)
+_APP_MODE = os.getenv("RIMA_APP_MODE", "production").strip().lower()
+if _APP_MODE == "production":
+    ALLOWED_ORIGINS = [
+        os.getenv("RIMA_PUBLIC_BASE_URL", "https://localhost:8443").strip().rstrip("/"),
+        "https://localhost:8443",
+    ]
+else:
+    ALLOWED_ORIGINS = [
+        "http://localhost:8000",
+        "http://127.0.0.1:8000",
+        "https://localhost:8443",
+        "https://127.0.0.1:8443",
+    ]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "X-CSRF-Token", "Authorization"],
 )
+
+
+@app.middleware("http")
+async def security_headers_middleware(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path.startswith("/api/auth") or request.url.path.startswith("/api/admin") or request.url.path.startswith("/oidc"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+app.include_router(oidc_router)
+app.include_router(auth_router)
 
 # Load CRNN Model
 device = None
@@ -679,7 +730,7 @@ def get_arduino_connection(angklung_id: int):
         arduino_serials[angklung_id] = None
         return None
 
-def send_to_arduino(note_num, angklung_id: int = 3, play_synth: bool = True, wait_response: bool = False):
+def send_to_arduino_detailed(note_num, angklung_id: int = 3, play_synth: bool = True, wait_response: bool = False) -> dict:
     if isinstance(note_num, int):
         notes_list = [note_num]
     elif isinstance(note_num, str):
@@ -693,121 +744,232 @@ def send_to_arduino(note_num, angklung_id: int = 3, play_synth: bool = True, wai
         for n in notes_list:
             if n != 0:
                 play_local_sound(n, angklung_id)
-    
-    target_id = angklung_id
-    if angklung_id == 2:
-        target_id = 1
-        actual_notes = [n + 16 for n in notes_list]
-    else:
-        actual_notes = notes_list
-        
-    if not actual_notes:
-        return True, "No notes"
 
-    ser = get_arduino_connection(target_id)
-    if ser is None:
-        notes_str = ",".join(str(x) for x in notes_list)
-        return True, f"Offline - Dimainkan di Laptop (Angklung: {angklung_id}, Nada: {notes_str})"
-        
-    payload = ",".join(str(x) for x in actual_notes)
-    
-    lock = arduino_locks.get(target_id)
-    if lock:
-        # Acquire lock with a timeout of 200ms (0.2s) to prevent deadlocks
-        acquired = lock.acquire(timeout=0.2)
-        if acquired:
-            try:
-                ser.reset_input_buffer()
-                ser.write(f"{payload}\n".encode('utf-8'))
-                if wait_response:
-                    response = ser.readline().decode('utf-8').strip()
-                    if not response:
-                        response = ser.readline().decode('utf-8').strip()
-                    return True, response
-                else:
-                    return True, f"Sent {payload} to Arduino {target_id}"
-            except Exception as e:
-                print(f"[SERIAL] Gagal kirim nada {payload} ke Angklung {target_id}: {e}")
-                try:
-                    ser.close()
-                except:
-                    pass
-                arduino_serials[target_id] = None
-                notes_str = ",".join(str(x) for x in notes_list)
-                return True, f"Error Serial ({e}) - Dimainkan di Laptop (Nada: {notes_str})"
-            finally:
-                lock.release()
+    def _dispatch(valid_notes: list, board: int) -> dict:
+        target_id = board
+        if board == 2:
+            target_id = 1
+            actual_notes = [n + 16 for n in valid_notes]
         else:
-            # Lock timeout: skip serial write to prevent server hang
-            print(f"[SERIAL] Lock timeout untuk Angklung {target_id} - Melompati pengiriman untuk mencegah deadlock.")
-            notes_str = ",".join(str(x) for x in notes_list)
-            return True, f"Lock Timeout - Dimainkan di Laptop (Nada: {notes_str})"
+            actual_notes = valid_notes
+
+        if not actual_notes:
+            return {"ok": True, "delivery_status": "empty", "hardware_dispatched": False, "message": "No notes"}
+
+        notes_str = ",".join(str(x) for x in valid_notes)
+        if SIMULATION_MODE:
+            return {
+                "ok": True,
+                "delivery_status": "simulation",
+                "hardware_dispatched": False,
+                "message": f"Simulasi (Angklung: {board}, Nada: {notes_str})",
+            }
+
+        ser = get_arduino_connection(target_id)
+        if ser is None:
+            return {
+                "ok": False,
+                "delivery_status": "offline",
+                "hardware_dispatched": False,
+                "message": f"Offline - Port serial Angklung {board} tidak terhubung",
+            }
+
+        payload = ",".join(str(x) for x in actual_notes)
+        lock = arduino_locks.get(target_id)
+        if not lock:
+            return {"ok": False, "delivery_status": "offline", "hardware_dispatched": False, "message": "Serial lock tidak tersedia"}
+
+        acquired = lock.acquire(timeout=0.2)
+        if not acquired:
+            return {
+                "ok": False,
+                "delivery_status": "timeout",
+                "hardware_dispatched": False,
+                "message": f"Lock Timeout untuk Angklung {target_id}",
+            }
+
+        try:
+            ser.reset_input_buffer()
+            ser.write(f"{payload}\n".encode('utf-8'))
+            if wait_response:
+                response = ser.readline().decode('utf-8').strip()
+                if not response:
+                    response = ser.readline().decode('utf-8').strip()
+                return {"ok": True, "delivery_status": "sent", "hardware_dispatched": True, "message": response}
+            return {"ok": True, "delivery_status": "sent", "hardware_dispatched": True, "message": f"Sent {payload} to Arduino {target_id}"}
+        except Exception as e:
+            print(f"[SERIAL] Gagal kirim nada {payload} ke Angklung {target_id}: {e}")
+            try:
+                ser.close()
+            except:
+                pass
+            arduino_serials[target_id] = None
+            return {
+                "ok": False,
+                "delivery_status": "serial_error",
+                "hardware_dispatched": False,
+                "message": f"Error Serial ({e})",
+            }
+        finally:
+            lock.release()
+
+    return guarded_hardware_dispatch(notes_list, angklung_id, _dispatch)
+
+
+def send_to_arduino(note_num, angklung_id: int = 3, play_synth: bool = True, wait_response: bool = False):
+    res = send_to_arduino_detailed(note_num, angklung_id=angklung_id, play_synth=play_synth, wait_response=wait_response)
+    return res["ok"], res["message"]
+
+
+def send_raw_command_to_arduino_detailed(command_str: str, board_id: int) -> dict:
+    def _dispatch_raw(cmd: str, b_id: int) -> dict:
+        if SIMULATION_MODE:
+            return {"ok": True, "delivery_status": "simulation", "hardware_dispatched": False, "message": f"Simulasi raw {cmd}"}
+        ser = get_arduino_connection(b_id)
+        if ser is None:
+            return {"ok": False, "delivery_status": "offline", "hardware_dispatched": False, "message": f"Offline - Angklung {b_id} tidak terhubung"}
+        lock = arduino_locks.get(b_id)
+        if not lock:
+            return {"ok": False, "delivery_status": "offline", "hardware_dispatched": False, "message": "Serial lock tidak tersedia"}
+        acquired = lock.acquire(timeout=0.2)
+        if not acquired:
+            return {"ok": False, "delivery_status": "timeout", "hardware_dispatched": False, "message": f"Lock Timeout Angklung {b_id}"}
+        try:
+            ser.reset_input_buffer()
+            ser.write(f"{cmd}\n".encode('utf-8'))
+            ser.readline()
+            return {"ok": True, "delivery_status": "sent", "hardware_dispatched": True, "message": f"Sent {cmd} to Arduino {b_id}"}
+        except Exception as e:
+            print(f"[SERIAL] Gagal mengirim perintah raw {cmd} ke Angklung {b_id}: {e}")
+            try:
+                ser.close()
+            except:
+                pass
+            arduino_serials[b_id] = None
+            return {"ok": False, "delivery_status": "serial_error", "hardware_dispatched": False, "message": f"Error Serial ({e})"}
+        finally:
+            lock.release()
+
+    return guarded_raw_dispatch(command_str, board_id, _dispatch_raw)
+
 
 def send_raw_command_to_arduino(command_str: str, board_id: int):
-    ser = get_arduino_connection(board_id)
-    if ser is not None:
-        lock = arduino_locks.get(board_id)
-        if lock:
-            acquired = lock.acquire(timeout=0.2)
-            if acquired:
-                try:
-                    ser.reset_input_buffer()
-                    ser.write(f"{command_str}\n".encode('utf-8'))
-                    # Read response if any
-                    ser.readline()
-                except Exception as e:
-                    print(f"[SERIAL] Gagal mengirim perintah raw {command_str} ke Angklung {board_id}: {e}")
-                    try: ser.close()
-                    except: pass
-                    arduino_serials[board_id] = None
-                finally:
-                    lock.release()
-    else:
-        return True, "No lock"
+    res = send_raw_command_to_arduino_detailed(command_str, board_id)
+    return res["ok"], res["message"]
+
+
+def is_robot_idle() -> bool:
+    """Robot idle bila tidak ada pemutaran lagu dan tidak ada nada MIDI yang aktif."""
+    has_active_midi_notes = False
+    try:
+        with active_midi_notes_lock:
+            has_active_midi_notes = len(active_midi_notes) > 0
+    except NameError:
+        pass
+    return (not song_playback_active) and (not has_active_midi_notes)
+
+
+def get_sim_mode() -> bool:
+    return SIMULATION_MODE
+
 
 @app.post("/api/config-arduino")
-def config_arduino(data: dict):
+def config_arduino(
+    request: Request,
+    data: dict,
+    principal=Depends(
+        require_policy(
+            "config_write",
+            "arduino_config",
+            is_robot_idle_fn=lambda: is_robot_idle(),
+            get_sim_mode_fn=lambda: get_sim_mode(),
+            get_latch_fn=get_emergency_latch,
+        )
+    ),
+):
     global SERIAL_PORTS, arduino_serials, SIMULATION_MODE
-    port1 = data.get("port1", SERIAL_PORTS[1])
-    port2 = data.get("port2", SERIAL_PORTS[2])
-    port3 = data.get("port3", SERIAL_PORTS[3])
-    sim_mode = data.get("simulation_mode", SIMULATION_MODE)
-    
+    port1 = str(data.get("port1", SERIAL_PORTS[1])).strip()
+    port2 = str(data.get("port2", SERIAL_PORTS[2])).strip()
+    port3 = str(data.get("port3", SERIAL_PORTS[3])).strip()
+    sim_mode = bool(data.get("simulation_mode", SIMULATION_MODE))
+
+    if is_simulation_locked() and not sim_mode:
+        log_event(
+            actor_id=principal.sub,
+            role=principal.role,
+            action="config_write",
+            resource="arduino_config",
+            endpoint="/api/config-arduino",
+            client_ip=request.client.host if request.client else "unknown",
+            outcome="DENIED",
+            reason_code="SIMULATION_LOCKED",
+            policy_id="P07",
+        )
+        raise HTTPException(status_code=403, detail="Mode simulasi dikunci oleh konfigurasi server.")
+
     SIMULATION_MODE = sim_mode
     if SIMULATION_MODE:
-        # If in simulation mode, close any open serial ports
         for i in [1, 2, 3]:
             if arduino_serials[i]:
-                try: arduino_serials[i].close()
-                except: pass
+                try:
+                    arduino_serials[i].close()
+                except:
+                    pass
                 arduino_serials[i] = None
-                
+
     if port1 != SERIAL_PORTS[1]:
         if arduino_serials[1]:
-            try: arduino_serials[1].close()
-            except: pass
+            try:
+                arduino_serials[1].close()
+            except:
+                pass
             arduino_serials[1] = None
         SERIAL_PORTS[1] = port1
-        
+
     if port2 != SERIAL_PORTS[2]:
         if arduino_serials[2]:
-            try: arduino_serials[2].close()
-            except: pass
+            try:
+                arduino_serials[2].close()
+            except:
+                pass
             arduino_serials[2] = None
         SERIAL_PORTS[2] = port2
-        
+
     if port3 != SERIAL_PORTS[3]:
         if arduino_serials[3]:
-            try: arduino_serials[3].close()
-            except: pass
+            try:
+                arduino_serials[3].close()
+            except:
+                pass
             arduino_serials[3] = None
         SERIAL_PORTS[3] = port3
-        
-    print(f"[API] Update ports serial -> Angklung1: {SERIAL_PORTS[1]}, Angklung2: {SERIAL_PORTS[2]}, Angklung3: {SERIAL_PORTS[3]}, Simulation Mode: {SIMULATION_MODE}")
+
+    # Simpan konfigurasi terenkripsi AES-256-GCM
+    save_encrypted_file(
+        SECURE_CONFIG_PATH,
+        {"ports": SERIAL_PORTS, "simulation_mode": SIMULATION_MODE},
+        record_id="arduino_config",
+    )
+
+    log_event(
+        actor_id=principal.sub,
+        role=principal.role,
+        action="config_write",
+        resource="arduino_config",
+        endpoint="/api/config-arduino",
+        client_ip=request.client.host if request.client else "unknown",
+        outcome="SUCCESS",
+        reason_code="CONFIG_SAVED_ENCRYPTED",
+        policy_id="P01",
+        details={"port1": port1, "port3": port3, "simulation_mode": SIMULATION_MODE},
+    )
     return {"status": "success", "ports": SERIAL_PORTS, "simulation_mode": SIMULATION_MODE}
 
+
 @app.get("/api/ports")
-def get_available_ports():
+def get_available_ports(
+    principal=Depends(require_policy("ports_read", "arduino_config", require_csrf=False)),
+):
     ports_list = []
     try:
         if HAS_SERIAL:
@@ -850,14 +1012,44 @@ def arduino_status():
     return status_res
 
 @app.get("/api/arduino/play")
-def arduino_play(note: int, angklung_id: int = 3):
+def arduino_play(
+    note: int,
+    angklung_id: int = 3,
+    _principal=Depends(
+        require_policy(
+            "hardware_play",
+            "hardware_play",
+            require_csrf=False,
+            get_sim_mode_fn=lambda: get_sim_mode(),
+            get_latch_fn=get_emergency_latch,
+        )
+    ),
+):
     if note < 1 or note > 16:
         raise HTTPException(status_code=400, detail="Nomor nada harus antara 1-16")
-    success, response = send_to_arduino(note, angklung_id)
-    return {"status": "success", "response": response}
+    res = send_to_arduino_detailed(note, angklung_id)
+    return {
+        "status": "success" if res["ok"] else res["delivery_status"],
+        "delivery_status": res["delivery_status"],
+        "mode": "simulation" if SIMULATION_MODE else "physical",
+        "hardware_dispatched": res["hardware_dispatched"],
+        "response": res["message"],
+    }
 
 @app.get("/api/arduino/play_chord")
-def arduino_play_chord(notes: str, angklung_id: int = 3):
+def arduino_play_chord(
+    notes: str,
+    angklung_id: int = 3,
+    _principal=Depends(
+        require_policy(
+            "hardware_play",
+            "hardware_play",
+            require_csrf=False,
+            get_sim_mode_fn=lambda: get_sim_mode(),
+            get_latch_fn=get_emergency_latch,
+        )
+    ),
+):
     try:
         note_list = [int(n) for n in notes.split(",") if n]
     except ValueError:
@@ -867,11 +1059,29 @@ def arduino_play_chord(notes: str, angklung_id: int = 3):
     if not valid_notes:
         raise HTTPException(status_code=400, detail="Tidak ada nada valid (1-16)")
         
-    success, response = send_to_arduino(valid_notes, angklung_id)
-    return {"status": "success", "response": response}
+    res = send_to_arduino_detailed(valid_notes, angklung_id)
+    return {
+        "status": "success" if res["ok"] else res["delivery_status"],
+        "delivery_status": res["delivery_status"],
+        "mode": "simulation" if SIMULATION_MODE else "physical",
+        "hardware_dispatched": res["hardware_dispatched"],
+        "response": res["message"],
+    }
 
 @app.get("/api/arduino/play_multi")
-def arduino_play_multi(a1: str = "", a3: str = ""):
+def arduino_play_multi(
+    a1: str = "",
+    a3: str = "",
+    _principal=Depends(
+        require_policy(
+            "hardware_play",
+            "hardware_play",
+            require_csrf=False,
+            get_sim_mode_fn=lambda: get_sim_mode(),
+            get_latch_fn=get_emergency_latch,
+        )
+    ),
+):
     def run_send(notes_str, board_id):
         if not notes_str:
             return
@@ -1586,16 +1796,30 @@ def list_songs():
     return results
 
 @app.post("/api/arduino/play_song_file")
-def play_song_file(data: dict):
+def play_song_file(
+    data: dict,
+    _principal=Depends(
+        require_policy(
+            "hardware_play",
+            "hardware_play",
+            require_csrf=False,
+            get_sim_mode_fn=lambda: get_sim_mode(),
+            get_latch_fn=get_emergency_latch,
+        )
+    ),
+):
     global song_playback_active
-    file_name = data.get("file_name", "")
+    file_name = str(data.get("file_name", "")).strip()
     if not file_name:
         raise HTTPException(status_code=400, detail="Nama file lagu tidak ditentukan.")
-        
-    # Resolve absolute path and block directory traversal attacks
-    file_path = os.path.abspath(os.path.join(SONGS_DIR, file_name))
-    if not file_path.lower().startswith(os.path.abspath(SONGS_DIR).lower()):
+
+    # Canonical path containment & ekstensi .123
+    from pathlib import Path
+    songs_root = Path(SONGS_DIR).resolve()
+    target_path = (songs_root / file_name).resolve()
+    if not target_path.is_relative_to(songs_root) or target_path.suffix.lower() != ".123":
         raise HTTPException(status_code=400, detail="Akses file tidak diizinkan.")
+    file_path = str(target_path)
         
     if not os.path.exists(file_path):
         raise HTTPException(status_code=404, detail="File lagu tidak ditemukan.")
@@ -1644,7 +1868,7 @@ def stop_song():
     song_playback_active = False
     current_playback_token += 1
     
-    # Send reset command (0) to turn off all solenoids on Board 1 and 3
+    # Send reset command (0) to turn off all motor DC actuators on Board 1 and 3
     try:
         send_to_arduino(0, 1)
         send_to_arduino(0, 3)
@@ -1674,8 +1898,137 @@ def seek_song(data: dict):
     else:
         raise HTTPException(status_code=400, detail="Tidak ada lagu yang sedang aktif diputar.")
 
+@app.post("/api/operator/emergency-stop")
+def operator_emergency_stop(
+    request: Request,
+    principal=Depends(require_policy("emergency_stop", "hardware_play")),
+):
+    global song_playback_active, current_playback_token
+    song_playback_active = False
+    current_playback_token += 1
+    set_emergency_latch(True)
+
+    b1_res = send_to_arduino_detailed(0, 1, play_synth=False)
+    b3_res = send_to_arduino_detailed(0, 3, play_synth=False)
+    serial_stop_dispatched = (
+        b1_res["delivery_status"] == "sent" and b3_res["delivery_status"] == "sent"
+    )
+    # Firmware tidak menyediakan sensor feedback penghentian motor fisik
+    physical_stop_confirmed = False
+
+    log_event(
+        actor_id=principal.sub,
+        role=principal.role,
+        action="emergency_stop",
+        resource="hardware_play",
+        endpoint="/api/operator/emergency-stop",
+        client_ip=request.client.host if request.client else "unknown",
+        outcome="SUCCESS",
+        reason_code="EMERGENCY_LATCH_ENABLED",
+        policy_id="P04",
+        details={
+            "board1_status": b1_res["delivery_status"],
+            "board3_status": b3_res["delivery_status"],
+            "serial_stop_dispatched": serial_stop_dispatched,
+            "physical_stop_confirmed": physical_stop_confirmed,
+        },
+    )
+    return {
+        "status": "success",
+        "emergency_latch": True,
+        "serial_stop_dispatched": serial_stop_dispatched,
+        "physical_stop_confirmed": physical_stop_confirmed,
+        "board1_stop_status": b1_res["delivery_status"],
+        "board3_stop_status": b3_res["delivery_status"],
+        "message": "Emergency Stop latch aktif. Pengiriman perintah serial henti dibedakan dari konfirmasi fisik motor (tanpa sensor feedback).",
+    }
+
+
+@app.post("/api/operator/resume")
+def operator_resume(
+    request: Request,
+    principal=Depends(require_policy("resume", "hardware_play")),
+):
+    set_emergency_latch(False)
+    log_event(
+        actor_id=principal.sub,
+        role=principal.role,
+        action="resume",
+        resource="hardware_play",
+        endpoint="/api/operator/resume",
+        client_ip=request.client.host if request.client else "unknown",
+        outcome="SUCCESS",
+        reason_code="EMERGENCY_LATCH_CLEARED",
+        policy_id="P05",
+    )
+    return {"status": "success", "emergency_latch": False, "message": "Sistem kembali normal."}
+
+
+@app.get("/api/admin/audit")
+def admin_audit_list(
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    outcome: str = Query(""),
+    action: str = Query(""),
+    principal=Depends(require_policy("audit_read", "audit_log", require_csrf=False)),
+):
+    return query_events(
+        limit=limit,
+        offset=offset,
+        outcome=outcome.strip() or None,
+        action=action.strip() or None,
+    )
+
+
+@app.get("/api/admin/audit/verify")
+def admin_audit_verify(
+    request: Request,
+    principal=Depends(require_policy("audit_verify", "audit_log", require_csrf=False)),
+):
+    res = verify_chain()
+    log_event(
+        actor_id=principal.sub,
+        role=principal.role,
+        action="audit_verify",
+        resource="audit_log",
+        endpoint="/api/admin/audit/verify",
+        client_ip=request.client.host if request.client else "unknown",
+        outcome="SUCCESS" if res.get("valid") else "FAILURE",
+        reason_code="CHAIN_VALID" if res.get("valid") else "CHAIN_BROKEN",
+        policy_id="P06",
+        details={"checked": res.get("checked", 0)},
+    )
+    return res
+
+
+@app.get("/api/admin/audit/export")
+def admin_audit_export(
+    request: Request,
+    fmt: str = Query("jsonl", pattern="^(jsonl|csv)$"),
+    principal=Depends(require_policy("audit_export", "audit_log", require_csrf=False)),
+):
+    content = export_events(fmt=fmt)
+    log_event(
+        actor_id=principal.sub,
+        role=principal.role,
+        action="audit_export",
+        resource="audit_log",
+        endpoint="/api/admin/audit/export",
+        client_ip=request.client.host if request.client else "unknown",
+        outcome="SUCCESS",
+        reason_code=f"EXPORT_{fmt.upper()}",
+        policy_id="P06",
+    )
+    media = "text/csv" if fmt == "csv" else "application/x-ndjson"
+    return PlainTextResponse(content=content, media_type=media)
+
+
 @app.post("/api/arduino/volume")
-def set_volume_settings(data: dict):
+def set_volume_settings(
+    request: Request,
+    data: dict,
+    principal=Depends(require_policy("volume_write", "audio_volume")),
+):
     global global_synth_volume, global_physical_power, global_v1_volume, global_v2_volume, global_vb_volume, global_va_volume
     global global_v1_staccato, global_v2_staccato, global_vb_staccato, global_va_staccato
     
@@ -1712,28 +2065,48 @@ def set_volume_settings(data: dict):
     if va_stac is not None:
         global_va_staccato = bool(va_stac)
         
+    b1_raw_status = "unchanged"
+    b3_raw_status = "unchanged"
     if phys_power is not None:
         global_physical_power = max(10, min(100, int(phys_power)))
-        
-        # Calculate dynamic pulse width (durasiGetar) to cover the full physical range:
-        # Mel/Chord (Arduino 1): 10% -> ~22ms, 100% -> 85ms (maksimal kencang)
-        # Bass (Arduino 3): 10% -> ~17ms, 100% -> 60ms (maksimal kencang)
+
+        # Nilai baseline KP sebelum konfirmasi batas duty cycle/durasi hardware
         duration_mel = int(15 + (global_physical_power / 100.0) * 70)
         duration_bass = int(12 + (global_physical_power / 100.0) * 48)
-        
-        # Send raw duration change command 'P<duration>' to Arduinos
-        def update_arduinos():
-            send_raw_command_to_arduino(f"P{duration_mel}", 1)
-            send_raw_command_to_arduino(f"P{duration_bass}", 3)
-            
-        t = threading.Thread(target=update_arduinos)
-        t.daemon = True
-        t.start()
-        
+
+        b1_res = send_raw_command_to_arduino_detailed(f"P{duration_mel}", 1)
+        b3_res = send_raw_command_to_arduino_detailed(f"P{duration_bass}", 3)
+        b1_raw_status = b1_res["delivery_status"]
+        b3_raw_status = b3_res["delivery_status"]
+
+    outcome = "SUCCESS"
+    if phys_power is not None and not SIMULATION_MODE and (b1_raw_status != "sent" or b3_raw_status != "sent"):
+        outcome = "FAILURE"
+
+    log_event(
+        actor_id=principal.sub,
+        role=principal.role,
+        action="volume_write",
+        resource="audio_volume",
+        endpoint="/api/arduino/volume",
+        client_ip=request.client.host if request.client else "unknown",
+        outcome=outcome,
+        reason_code="VOLUME_AND_POWER_UPDATED" if outcome == "SUCCESS" else "SERIAL_DISPATCH_FAILED",
+        policy_id="P02",
+        details={
+            "synth_volume": global_synth_volume,
+            "physical_power": global_physical_power,
+            "board1_status": b1_raw_status,
+            "board3_status": b3_raw_status,
+        },
+    )
+
     return {
-        "status": "success",
+        "status": "success" if outcome == "SUCCESS" else "partial_failure",
         "synth_volume": global_synth_volume,
         "physical_power": global_physical_power,
+        "board1_status": b1_raw_status,
+        "board3_status": b3_raw_status,
         "v1_volume": global_v1_volume,
         "v2_volume": global_v2_volume,
         "vb_volume": global_vb_volume,
@@ -1741,7 +2114,7 @@ def set_volume_settings(data: dict):
         "v1_staccato": global_v1_staccato,
         "v2_staccato": global_v2_staccato,
         "vb_staccato": global_vb_staccato,
-        "va_staccato": global_va_staccato
+        "va_staccato": global_va_staccato,
     }
 
 CLASS_REGION_FOLDERS = {
@@ -1968,8 +2341,18 @@ async def transcribe_vocal_audio_file(file: UploadFile = File(...), key_sig: str
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Gagal mendeteksi melodi vokal dari file audio: {e}")
 
+def _is_ws_origin_allowed(websocket: WebSocket) -> bool:
+    origin = websocket.headers.get("origin")
+    if not origin:
+        return True
+    return origin in ALLOWED_ORIGINS
+
+
 @app.websocket("/ws/pitch")
 async def pitch_websocket(websocket: WebSocket):
+    if not _is_ws_origin_allowed(websocket):
+        await websocket.close(code=1008)
+        return
     """Streams real-time pitch detection from the server's microphone to the client."""
     if not HAS_AI:
         await websocket.accept()
@@ -2063,8 +2446,35 @@ main_event_loop = None
 
 @app.on_event("startup")
 def startup_event():
-    global main_event_loop
+    global main_event_loop, SERIAL_PORTS, SIMULATION_MODE
     main_event_loop = asyncio.get_event_loop()
+    init_audit_db()
+    try:
+        saved_cfg = load_encrypted_file(SECURE_CONFIG_PATH, record_id="arduino_config")
+        if saved_cfg:
+            if isinstance(saved_cfg.get("ports"), dict):
+                for k, v in saved_cfg["ports"].items():
+                    SERIAL_PORTS[int(k)] = v
+            if not is_simulation_locked() and "simulation_mode" in saved_cfg:
+                SIMULATION_MODE = bool(saved_cfg["simulation_mode"])
+    except Exception as e:
+        SIMULATION_MODE = True
+        print(f"[SECURITY] Gagal memverifikasi secure_config.enc (fail-safe SIMULATION_MODE=True): {e}")
+        try:
+            log_event(
+                actor_id="system",
+                role="system",
+                action="CONFIG_LOAD_FAILED",
+                resource="arduino_config",
+                endpoint="startup",
+                client_ip="127.0.0.1",
+                outcome="FAILURE",
+                reason_code="CONFIG_TAMPER_OR_CORRUPT",
+                policy_id="T02",
+                details={"error": str(e)},
+            )
+        except Exception:
+            pass
     init_midi()
 
 def broadcast_midi_event(note_num: int, angklung_id: int, action: str, midi_note: int = None):
@@ -2213,7 +2623,9 @@ def midi_listener_loop(device_id: int):
 
 
 @app.get("/api/midi/devices")
-def get_midi_devices():
+def get_midi_devices(
+    principal=Depends(require_policy("ports_read", "midi_config", require_csrf=False)),
+):
     if not init_midi():
         return []
         
@@ -2242,7 +2654,11 @@ def get_midi_devices():
     return devices
 
 @app.post("/api/midi/connect")
-def connect_midi(data: dict):
+def connect_midi(
+    request: Request,
+    data: dict,
+    principal=Depends(require_policy("midi_write", "midi_config")),
+):
     global midi_listener_active, midi_thread, connected_midi_device_id, connected_midi_device_name
     if not init_midi():
         raise HTTPException(status_code=503, detail="Pygame MIDI tidak tersedia pada sistem ini.")
@@ -2274,7 +2690,10 @@ def connect_midi(data: dict):
     return {"status": "success", "message": f"Mencoba menyambung ke {dev_name}."}
 
 @app.post("/api/midi/disconnect")
-def disconnect_midi():
+def disconnect_midi(
+    request: Request,
+    principal=Depends(require_policy("midi_write", "midi_config")),
+):
     global midi_listener_active, midi_thread, connected_midi_device_id, connected_midi_device_name
     midi_listener_active = False
     if midi_thread is not None:
@@ -2295,6 +2714,9 @@ def get_midi_status():
 
 @app.websocket("/ws/midi")
 async def midi_websocket(websocket: WebSocket):
+    if not _is_ws_origin_allowed(websocket) or len(active_midi_websockets) >= 10:
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     active_midi_websockets.append(websocket)
     print(f"[WS-MIDI] Klien terhubung. Total: {len(active_midi_websockets)}")
@@ -2315,4 +2737,30 @@ async def midi_websocket(websocket: WebSocket):
 app.mount("/", StaticFiles(directory="public", html=True), name="public")
 
 if __name__ == "__main__":
-    uvicorn.run("src.api:app", host="0.0.0.0", port=8000, reload=True)
+    from pathlib import Path
+    cert_file = Path(__file__).resolve().parents[1] / "deployment" / "certs" / "server.crt"
+    key_file = Path(__file__).resolve().parents[1] / "deployment" / "certs" / "server.key"
+    app_mode = os.getenv("RIMA_APP_MODE", "production").strip().lower()
+    require_tls = app_mode == "production" or os.getenv("RIMA_REQUIRE_TLS", "false").lower() == "true"
+    disable_tls = os.getenv("RIMA_DISABLE_TLS", "false").lower() == "true"
+
+    if app_mode == "production" and disable_tls:
+        raise RuntimeError("Mode production melarang RIMA_DISABLE_TLS=true (HTTP tidak diizinkan).")
+
+    if require_tls and (not cert_file.exists() or not key_file.exists()):
+        raise RuntimeError("Mode production/TLS wajib memiliki deployment/certs/server.crt dan server.key. Tidak ada fallback HTTP.")
+
+    use_tls = cert_file.exists() and key_file.exists() and (not disable_tls or require_tls)
+    host = os.getenv("RIMA_HOST", "127.0.0.1")
+    port = int(os.getenv("RIMA_PORT", "8443" if use_tls else "8000"))
+    if use_tls:
+        uvicorn.run(
+            "src.api:app",
+            host=host,
+            port=port,
+            reload=False,
+            ssl_certfile=str(cert_file),
+            ssl_keyfile=str(key_file),
+        )
+    else:
+        uvicorn.run("src.api:app", host=host, port=port, reload=False)

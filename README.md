@@ -119,3 +119,18 @@ Untuk performa optimal, ikuti panduan berikut:
    ```bash
    python src/inference.py
    ```
+
+
+---
+
+## 4. Keamanan Sistem (R.I.M.A. IFTER)
+
+Versi IFTER menambahkan empat elemen keamanan di atas arsitektur aktuator **motor DC** (48 kanal via Arduino Nano + IC 74HC595 + ULN2803):
+1. **Threat Modeling (STRIDE):** Terdokumentasi pada `security_docs/STRIDE_RISK_REGISTER.md`.
+2. **RBAC & ABAC + Hardware Safety Gateway:**
+   - **Guest** tetap mengakses fitur publik tanpa login.
+   - **Operator** mengakses pengaturan volume aman, `Emergency Stop`, dan `Resume`.
+   - **Admin** mengakses konfigurasi port serial, mode simulasi, perangkat MIDI, dan Audit Trail.
+   - Seluruh jalur aktuasi melewati `src/hardware_gateway.py` (sinkronisasi `_GATEWAY_LOCK`, `emergency_latch`, dan pembedaan status `simulation` vs `sent` vs `offline`/`serial_error`).
+3. **OAuth 2.0 & OIDC (BFF):** Local OIDC Provider (`/oidc/...`) + BFF (`/api/auth/...`) menggunakan Authorization Code + PKCE (`S256`), `RS256` JWT, sesi server-side (`HttpOnly` cookie), CSRF token, dan idle lock 60 detik. Mode default adalah `production` (`https://localhost:8443`, tanpa fallback HTTP atau password demo default); mode `demo` harus diaktifkan secara eksplisit (`RIMA_APP_MODE=demo`).
+4. **Encryption & Audit Trail:** TLS lokal (`deployment/generate_certs.py`), enkripsi konfigurasi at-rest `AES-256-GCM` dengan *fail-safe* ke mode simulasi saat verifikasi gagal, serta `data/audit.db` berantai **HMAC-SHA256** dengan checkpoint periodik (`data/audit_checkpoint.json`).

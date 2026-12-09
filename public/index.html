@@ -15,7 +15,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;600;800;900&family=Inter:wght@400;600;700&display=swap" rel="stylesheet">
   <!-- FontAwesome for modern icons -->
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
-  <link rel="stylesheet" href="style.css?v=12">
+  <link rel="stylesheet" href="style.css?v=13">
   <!-- Main Application Logic Script (Version bumped to bust browser script cache) -->
   <script src="app.js?v=10"></script>
 </head>
@@ -797,13 +797,17 @@
       <div class="modal-card cn-modal-card">
         
         <div class="cn-modal-header">
-          <h3>Pengaturan Sistem</h3>
+          <div>
+            <h3>Pengaturan Sistem</h3>
+            <span id="auth-session-badge" style="font-size: 12px; color: #64748b; font-weight: 600;">Sesi: Guest</span>
+          </div>
           <button class="cn-close-btn" onclick="toggleSettingsModal()"><i class="fa-solid fa-xmark"></i></button>
         </div>
         
         <div class="cn-modal-tabs">
           <button class="tab-btn active" id="tab-btn-koneksi" onclick="switchSettingTab('koneksi')">Koneksi & Status</button>
           <button class="tab-btn" id="tab-btn-volume" onclick="switchSettingTab('volume')">Volume & Audio</button>
+          <button class="tab-btn" id="tab-btn-audit" onclick="switchSettingTab('audit')" style="display: none;">Audit Trail</button>
         </div>
         
         <!-- TAB KONEKSI -->
@@ -940,7 +944,47 @@
           </div>
         </div>
 
-        <div class="modal-actions">
+        <!-- TAB AUDIT TRAIL (Admin Only) -->
+        <div id="tab-audit" class="tab-content" style="display:none;">
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; flex-wrap: wrap;">
+            <span id="audit-verify-status" style="font-size: 13px; font-weight: 600; color: #475569;">Status Integritas: Belum diverifikasi</span>
+            <div style="display: flex; gap: 8px;">
+              <button type="button" class="modal-btn scan-btn" onclick="loadAuditEvents()"><i class="fa-solid fa-rotate"></i> Muat Ulang</button>
+              <button type="button" class="modal-btn scan-btn" onclick="verifyAuditIntegrity()"><i class="fa-solid fa-shield-check"></i> Verifikasi Rantai</button>
+              <button type="button" class="modal-btn scan-btn" onclick="exportAuditEvents('jsonl')"><i class="fa-solid fa-download"></i> Ekspor JSONL</button>
+            </div>
+          </div>
+          <div style="max-height: 280px; overflow-y: auto; border: 1px solid #e2e8f0; border-radius: 12px;">
+            <table style="width: 100%; border-collapse: collapse; font-size: 12px; text-align: left;">
+              <thead style="background: #f8fafc; position: sticky; top: 0;">
+                <tr>
+                  <th style="padding: 8px;">Waktu (UTC)</th>
+                  <th style="padding: 8px;">Aktor</th>
+                  <th style="padding: 8px;">Role</th>
+                  <th style="padding: 8px;">Aksi</th>
+                  <th style="padding: 8px;">Hasil</th>
+                  <th style="padding: 8px;">Alasan</th>
+                </tr>
+              </thead>
+              <tbody id="audit-table-body">
+                <tr><td colspan="6" style="padding: 12px; text-align: center; color: #94a3b8;">Klik Muat Ulang untuk menampilkan log audit.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="modal-actions" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <button type="button" class="modal-btn" onclick="triggerEmergencyStop()" style="background: #dc2626; color: white; border: none; border-radius: 100px; padding: 10px 16px; font-weight: 700; cursor: pointer;">
+              <i class="fa-solid fa-octagon-exclamation"></i> Emergency Stop
+            </button>
+            <button type="button" class="modal-btn" onclick="triggerOperatorResume()" style="background: #059669; color: white; border: none; border-radius: 100px; padding: 10px 16px; font-weight: 700; cursor: pointer;">
+              <i class="fa-solid fa-play"></i> Resume
+            </button>
+            <button type="button" class="modal-btn" onclick="logoutAuthSession()" style="background: #e2e8f0; color: #334155; border: none; border-radius: 100px; padding: 10px 16px; font-weight: 700; cursor: pointer;">
+              <i class="fa-solid fa-right-from-bracket"></i> Kunci / Logout
+            </button>
+          </div>
           <button class="modal-btn btn-save-cn" onclick="saveConnectionSettings()">Simpan Pengaturan</button>
         </div>
       </div>

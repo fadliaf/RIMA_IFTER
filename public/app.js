@@ -6,7 +6,7 @@ let settings = {
   port1: localStorage.getItem('rima_port_1') || 'COM10',
   port2: localStorage.getItem('rima_port_2') || 'COM11',
   port3: localStorage.getItem('rima_port_3') || 'COM12',
-  hostApi: localStorage.getItem('rima_host_api') || 'http://localhost:8000',
+  hostApi: window.location.origin,
   simulationMode: localStorage.getItem('rima_simulation_mode') === null ? false : localStorage.getItem('rima_simulation_mode') === 'true',
   synthVolume: localStorage.getItem('rima_synth_volume') === null ? 0.7 : parseFloat(localStorage.getItem('rima_synth_volume')),
   physicalPower: localStorage.getItem('rima_physical_power') === null ? 100 : parseInt(localStorage.getItem('rima_physical_power')),
@@ -463,50 +463,31 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }, 2500);
 
-  // Set initial settings values to modal inputs
-  scanComPorts();
   initDraggableAgenRimaFab();
-  document.getElementById('input-com-port-2').value = "Terintegrasi dengan Angklung 1";
-  document.getElementById('input-host-api').value = settings.hostApi;
+  const port2El = document.getElementById('input-com-port-2');
+  if (port2El) port2El.value = "Terintegrasi dengan Angklung 1";
+  const hostApiEl = document.getElementById('input-host-api');
+  if (hostApiEl) {
+    hostApiEl.value = window.location.origin;
+    hostApiEl.readOnly = true;
+  }
 
-  // Initialize view and run background connection checks
+  // Initialize view and run background connection checks (read-only for Guest)
   loadSongsFromBackend();
   checkConnections();
   setInterval(checkConnections, 6000); // Check connections every 6 seconds
 
-  // Auto-connect last MIDI device on startup
-  const savedMidiId = localStorage.getItem('rima_midi_device_id');
-  if (savedMidiId && savedMidiId !== 'null' && savedMidiId !== 'undefined') {
-    const parsedId = parseInt(savedMidiId, 10);
-    if (!isNaN(parsedId)) {
-      fetch(`${settings.hostApi}/api/midi/connect`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ device_id: parsedId })
-      }).catch(() => {});
-    }
-  }
-
   // Connect to MIDI feedback WebSocket
   connectMidiWebSocket();
 
-  // Initialize volume settings on backend
-  fetch(`${settings.hostApi}/api/arduino/volume`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      synth_volume: settings.synthVolume,
-      physical_power: settings.physicalPower,
-      v1_volume: settings.v1Volume,
-      v2_volume: settings.v2Volume,
-      vb_volume: settings.vbVolume,
-      va_volume: settings.vaVolume,
-      v1_staccato: settings.v1Staccato,
-      v2_staccato: settings.v2Staccato,
-      vb_staccato: settings.vbStaccato,
-      va_staccato: settings.vaStaccato
-    })
-  }).catch(() => {});
+  // Check OIDC BFF session on load (and reopen settings if returning from login)
+  refreshAuthSession().then((sess) => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('auth') === 'success' && sess && sess.authenticated) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      openSettingsModalActual();
+    }
+  });
 
 
 
@@ -671,18 +652,6 @@ async function checkConnections() {
 
   if (isApiOnline) {
     try {
-      // Sync configurations to python backend
-      await fetch(`${host}/api/config-arduino`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          port1: settings.port1,
-          port2: settings.port2,
-          port3: settings.port3,
-          simulation_mode: settings.simulationMode
-        })
-      });
-
       const response = await fetch(`${host}/api/arduino/status`);
       if (response.ok) {
         const data = await response.json();
@@ -848,49 +817,207 @@ async function scanComPorts() {
 }
 
 function switchSettingTab(tabId) {
-  // Update buttons
-  document.getElementById('tab-btn-koneksi').classList.remove('active');
-  document.getElementById('tab-btn-volume').classList.remove('active');
-  document.getElementById(`tab-btn-${tabId}`).classList.add('active');
+  document.getElementById('tab-btn-koneksi').classList.toggle('active', tabId === 'koneksi');
+  document.getElementById('tab-btn-volume').classList.toggle('active', tabId === 'volume');
+  const auditBtn = document.getElementById('tab-btn-audit');
+  if (auditBtn) auditBtn.classList.toggle('active', tabId === 'audit');
 
-  // Update content visibility
   document.getElementById('tab-koneksi').style.display = (tabId === 'koneksi') ? 'block' : 'none';
   document.getElementById('tab-volume').style.display = (tabId === 'volume') ? 'block' : 'none';
+  const auditTab = document.getElementById('tab-audit');
+  if (auditTab) auditTab.style.display = (tabId === 'audit') ? 'block' : 'none';
+  if (tabId === 'audit' && currentAuthSession.role === 'admin') {
+    loadAuditEvents();
+  }
+}
+
+let currentAuthSession = { authenticated: false, role: 'guest', user: null, csrf_token: '' };
+
+async function refreshAuthSession() {
+  try {
+    const res = await fetch(`${window.location.origin}/api/auth/session`, { credentials: 'same-origin' });
+    if (res.ok) {
+      currentAuthSession = await res.json();
+      return currentAuthSession;
+    }
+  } catch (_) {}
+  currentAuthSession = { authenticated: false, role: 'guest', user: null, csrf_token: '' };
+  return currentAuthSession;
+}
+
+async function logoutAuthSession() {
+  try {
+    await fetch(`${window.location.origin}/api/auth/logout`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'X-CSRF-Token': currentAuthSession.csrf_token || '' }
+    });
+  } catch (_) {}
+  currentAuthSession = { authenticated: false, role: 'guest', user: null, csrf_token: '' };
+  const modal = document.getElementById('settings-modal');
+  if (modal) modal.classList.remove('active');
 }
 
 async function toggleSettingsModal() {
-  const modal = document.getElementById('settings-modal');
-  if (!modal.classList.contains('active')) {
+  const modal = document.getElementById("settings-modal");
+  if (modal.classList.contains("active")) {
+    modal.classList.remove("active");
+    const playerPanel = document.getElementById("global-player-panel");
+    if (playerPanel) playerPanel.style.zIndex = "";
+    if (currentAuthSession.authenticated) {
+      try {
+        await fetch(`${window.location.origin}/api/auth/lock`, {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "X-CSRF-Token": currentAuthSession.csrf_token || "" }
+        });
+      } catch (_) {}
+      currentAuthSession = { authenticated: false, role: "guest", user: null, csrf_token: "" };
+    }
+    return;
+  }
+  const sess = await refreshAuthSession();
+  if (!sess.authenticated) {
+    window.location.href = `${window.location.origin}/api/auth/login`;
+    return;
+  }
+  await openSettingsModalActual();
+}
+
+async function openSettingsModalActual() {
+  const modal = document.getElementById("settings-modal");
+  const isAdmin = currentAuthSession.role === "admin";
+  const badge = document.getElementById("auth-session-badge");
+  if (badge && currentAuthSession.user) {
+    badge.textContent = `Sesi: ${currentAuthSession.user.username} (${currentAuthSession.role.toUpperCase()})`;
+  }
+  const auditBtn = document.getElementById("tab-btn-audit");
+  if (auditBtn) auditBtn.style.display = isAdmin ? "inline-block" : "none";
+
+  ["input-com-port-1", "input-com-port-3", "input-simulation-mode", "select-midi-device"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.disabled = !isAdmin;
+  });
+
+  if (isAdmin) {
     await scanComPorts();
-    document.getElementById('input-com-port-1').value = settings.port1;
-    document.getElementById('input-com-port-3').value = settings.port3;
-    document.getElementById('input-host-api').value = settings.hostApi;
-    document.getElementById('input-simulation-mode').checked = settings.simulationMode;
-    document.getElementById('input-synth-volume').value = Math.round(settings.synthVolume * 100);
-    document.getElementById('input-physical-volume').value = settings.physicalPower;
-    document.getElementById('input-volume-v1').value = Math.round(settings.v1Volume * 100);
-    document.getElementById('input-volume-v2').value = Math.round(settings.v2Volume * 100);
-    document.getElementById('input-volume-vb').value = Math.round(settings.vbVolume * 100);
-    document.getElementById('input-volume-va').value = Math.round(settings.vaVolume * 100);
-    
-    document.getElementById('input-staccato-v1').checked = settings.v1Staccato;
-    document.getElementById('input-staccato-v2').checked = settings.v2Staccato;
-    document.getElementById('input-staccato-vb').checked = settings.vbStaccato;
-    document.getElementById('input-staccato-va').checked = settings.vaStaccato;
-    
-    updateVolumeLabels();
-    
     await scanMidiDevices();
   }
-  modal.classList.toggle('active');
-  const playerPanel = document.getElementById('global-player-panel');
+
+  document.getElementById("input-com-port-1").value = settings.port1;
+  document.getElementById("input-com-port-3").value = settings.port3;
+  document.getElementById("input-host-api").value = window.location.origin;
+  document.getElementById("input-simulation-mode").checked = settings.simulationMode;
+  document.getElementById("input-synth-volume").value = Math.round(settings.synthVolume * 100);
+  document.getElementById("input-physical-volume").value = settings.physicalPower;
+  document.getElementById("input-volume-v1").value = Math.round(settings.v1Volume * 100);
+  document.getElementById("input-volume-v2").value = Math.round(settings.v2Volume * 100);
+  document.getElementById("input-volume-vb").value = Math.round(settings.vbVolume * 100);
+  document.getElementById("input-volume-va").value = Math.round(settings.vaVolume * 100);
+
+  document.getElementById("input-staccato-v1").checked = settings.v1Staccato;
+  document.getElementById("input-staccato-v2").checked = settings.v2Staccato;
+  document.getElementById("input-staccato-vb").checked = settings.vbStaccato;
+  document.getElementById("input-staccato-va").checked = settings.vaStaccato;
+
+  updateVolumeLabels();
+  switchSettingTab(isAdmin ? "koneksi" : "volume");
+
+  modal.classList.add("active");
+  const playerPanel = document.getElementById("global-player-panel");
   if (playerPanel) {
-    if (modal.classList.contains('active')) {
-      playerPanel.style.zIndex = '1';
-    } else {
-      playerPanel.style.zIndex = '';
-    }
+    playerPanel.style.zIndex = "1";
   }
+}
+
+async function triggerEmergencyStop() {
+  try {
+    const res = await fetch(`${window.location.origin}/api/operator/emergency-stop`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-CSRF-Token": currentAuthSession.csrf_token || "" }
+    });
+    const data = await res.json().catch(() => ({}));
+    alert(res.ok ? (data.message || "Emergency Stop aktif.") : (data.detail || "Gagal mengaktifkan Emergency Stop."));
+  } catch (err) {
+    alert("Gagal menghubungi server untuk Emergency Stop.");
+  }
+}
+
+async function triggerOperatorResume() {
+  try {
+    const res = await fetch(`${window.location.origin}/api/operator/resume`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "X-CSRF-Token": currentAuthSession.csrf_token || "" }
+    });
+    const data = await res.json().catch(() => ({}));
+    alert(res.ok ? (data.message || "Sistem kembali normal.") : (data.detail || "Gagal melakukan Resume."));
+  } catch (err) {
+    alert("Gagal menghubungi server untuk Resume.");
+  }
+}
+
+async function loadAuditEvents() {
+  const tbody = document.getElementById("audit-table-body");
+  if (!tbody) return;
+  try {
+    const res = await fetch(`${window.location.origin}/api/admin/audit?limit=30`, { credentials: "same-origin" });
+    if (!res.ok) {
+      tbody.textContent = "";
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.style.padding = "12px";
+      td.textContent = "Akses audit ditolak atau sesi berakhir.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    const data = await res.json();
+    tbody.textContent = "";
+    if (!data.items || data.items.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.style.padding = "12px";
+      td.textContent = "Belum ada event audit.";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+    data.items.forEach((ev) => {
+      const tr = document.createElement("tr");
+      tr.style.borderBottom = "1px solid #f1f5f9";
+      [ev.timestamp_utc, ev.actor_id, ev.role, ev.action, ev.outcome, ev.reason_code].forEach((val) => {
+        const td = document.createElement("td");
+        td.style.padding = "6px 8px";
+        td.textContent = val || "-";
+        tr.appendChild(td);
+      });
+      tbody.appendChild(tr);
+    });
+  } catch (_) {}
+}
+
+async function verifyAuditIntegrity() {
+  const statusEl = document.getElementById("audit-verify-status");
+  try {
+    const res = await fetch(`${window.location.origin}/api/admin/audit/verify`, { credentials: "same-origin" });
+    const data = await res.json().catch(() => ({}));
+    if (statusEl) {
+      const chainText = data.chain_valid ? "HMAC Chain: Valid" : `HMAC Chain: Rusak (${data.chain_reason || ""})`;
+      const cpText = data.checkpoint_present
+        ? (data.checkpoint_valid ? "Checkpoint: Valid" : `Checkpoint: Rusak (${data.checkpoint_reason || ""})`)
+        : "Checkpoint: Belum ada";
+      statusEl.textContent = `${chainText} | ${cpText} (${data.checked || 0} record)`;
+      statusEl.style.color = data.valid ? "#059669" : "#dc2626";
+    }
+  } catch (_) {}
+}
+
+function exportAuditEvents(fmt) {
+  window.open(`${window.location.origin}/api/admin/audit/export?fmt=${encodeURIComponent(fmt || "jsonl")}`, "_blank");
 }
 
 function updateVolumeLabels() {
@@ -961,11 +1088,15 @@ async function saveConnectionSettings() {
   localStorage.setItem('rima_vb_staccato', vbStacVal);
   localStorage.setItem('rima_va_staccato', vaStacVal);
 
-  // Send volume settings to API
+  // Send volume settings to API (Operator/Admin with CSRF)
   try {
-    await fetch(`${hostVal}/api/arduino/volume`, {
+    const volRes = await fetch(`${window.location.origin}/api/arduino/volume`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': currentAuthSession.csrf_token || ''
+      },
       body: JSON.stringify({
         synth_volume: synthVolVal,
         physical_power: physVolVal,
@@ -979,12 +1110,41 @@ async function saveConnectionSettings() {
         va_staccato: vaStacVal
       })
     });
+    if (volRes.status === 401 || volRes.status === 403) {
+      alert('Sesi habis atau tidak memiliki izin mengubah volume.');
+    }
   } catch (err) {
     console.error("Gagal mengirim pengaturan volume:", err);
   }
 
-  // Connect or disconnect MIDI device ONLY if user explicitly changed the selection!
-  if (selectMidi) {
+  // Admin-only: update Arduino port/simulasi & MIDI
+  if (currentAuthSession.role === 'admin') {
+    try {
+      const cfgRes = await fetch(`${window.location.origin}/api/config-arduino`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-CSRF-Token': currentAuthSession.csrf_token || ''
+        },
+        body: JSON.stringify({
+          port1: p1,
+          port2: p1,
+          port3: p3,
+          simulation_mode: simMode
+        })
+      });
+      if (!cfgRes.ok) {
+        const errJson = await cfgRes.json().catch(() => ({}));
+        alert(errJson.detail || 'Gagal menyimpan konfigurasi perangkat keras.');
+      }
+    } catch (e) {
+      console.error("Gagal menyimpan config arduino:", e);
+    }
+  }
+
+  // Connect or disconnect MIDI device ONLY if Admin & explicitly changed
+  if (selectMidi && currentAuthSession.role === 'admin') {
     const selectedVal = selectMidi.value;
     const activeVal = currentActiveConnectedMidiId ? currentActiveConnectedMidiId.toString() : "";
 
@@ -992,9 +1152,13 @@ async function saveConnectionSettings() {
       if (selectedVal !== "") {
         const deviceId = parseInt(selectedVal, 10);
         try {
-          await fetch(`${hostVal}/api/midi/connect`, {
+          await fetch(`${window.location.origin}/api/midi/connect`, {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-CSRF-Token': currentAuthSession.csrf_token || ''
+            },
             body: JSON.stringify({ device_id: deviceId })
           });
           currentActiveConnectedMidiId = selectedVal;
@@ -1003,9 +1167,12 @@ async function saveConnectionSettings() {
           console.error("Gagal menyambung MIDI:", e);
         }
       } else if (activeVal !== "") {
-        // Only disconnect if there was an active MIDI device and the user explicitly chose "-- Scan/Pilih Keyboard MIDI --"
         try {
-          await fetch(`${hostVal}/api/midi/disconnect`, { method: 'POST' });
+          await fetch(`${window.location.origin}/api/midi/disconnect`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'X-CSRF-Token': currentAuthSession.csrf_token || '' }
+          });
           currentActiveConnectedMidiId = null;
           localStorage.removeItem('rima_midi_device_id');
         } catch (_) {}
@@ -3028,6 +3195,12 @@ document.addEventListener('click', (e) => {
 // Explicitly register UI event handler functions on global window object
 window.navigateTo = navigateTo;
 window.toggleSettingsModal = toggleSettingsModal;
+window.logoutAuthSession = logoutAuthSession;
+window.triggerEmergencyStop = triggerEmergencyStop;
+window.triggerOperatorResume = triggerOperatorResume;
+window.loadAuditEvents = loadAuditEvents;
+window.verifyAuditIntegrity = verifyAuditIntegrity;
+window.exportAuditEvents = exportAuditEvents;
 window.switchSettingTab = switchSettingTab;
 window.saveConnectionSettings = saveConnectionSettings;
 window.scanMidiDevices = scanMidiDevices;

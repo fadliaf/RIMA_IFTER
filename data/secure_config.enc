@@ -1,0 +1,8 @@
+{
+  "v": "1.0",
+  "alg": "AES-256-GCM",
+  "key_id": "k1",
+  "record_id": "arduino_config",
+  "nonce": "1TWFRTJz7ClfZELL",
+  "ciphertext": "64k2hZq4KLFjGutzDnQp4+tD41mh/qgD6XiS0L54Mc57ux4i3BnimAkcvQMpSCbizPVyKzwUby2k9PFTHSaUQ5WOaJ4+ZP6S2Bogf/VdLcZry/AT"
+}

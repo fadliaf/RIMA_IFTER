@@ -2,6 +2,9 @@
 _DevTools_and_Hardware/
 _Research_and_Dataset/
 
+# Konfigurasi Rahasia (PIN Admin)
+.env
+
 # Python Virtual Environments
 .venv/
 env/
